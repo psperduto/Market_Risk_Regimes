@@ -1,0 +1,980 @@
+---
+title: "Modeling Financial Regimes with Hidden Markov Models"
+author: "Preston Sperduto"
+date: "December 2026"
+output:
+  html_document:
+    df_print: paged
+  pdf_document:
+    number_sections: true
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+- \usepackage{algorithm}
+- \usepackage{algpseudocode}
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 4,
+  dpi = 300
+)
+
+library(ggplot2)
+library(dplyr)
+library(knitr)
+library(arrow)
+```
+
+# Introduction
+
+Financial return data is one of the most widely studied subjects in
+statistical finance due to its distinct statistical properties.
+Financial markets are characterized by heavy-tailed return
+distributions, non-constant volatility, and periods of persistent
+uncertainty. These characteristics make financial returns difficult to
+model using traditional time series methods that rely on Gaussian
+assumptions and constant variance. However, the presence of these
+properties also provides an opportunity to extract useful information
+about underlying market conditions through more flexible statistical
+models.
+
+In this analysis we model financial market regimes using Hidden Markov
+Models and their extensions to traditional methods to better understand
+the latent market volatility. The primary objectives are to identify the
+distinct regime structure from historic data, correctly identify and
+label these regimes through changing market conditions. We will also
+examine how incorporating our regime identification of these latent
+states affect the accuracy of forecasting financial risk.
+
+For our analysis we will focus on the daily returns of the SPDR S&P 500
+ETF (SPY) return data from January 2016 through November 2026. We begin
+by fitting a Gaussian HMM using the Baum-Welch algorithm to estimate the
+model's ability to identify and classify historical market regimes and
+transition probabilities. We then evaluate the models ability to
+identify and classify historical regimes, Given the heavy-tailed nature
+of financial returns, we extend past a traditional Gaussian HMM to a
+Student-t HMM, estimating the parameters through numerical maximum
+likelihood. Both models are restricted to strictly two latent states to
+preserve the interpretability of the individual regime states. Once more
+extending the HMM structure we incorporate GARCH models to account for
+the conditional volatility and determine effectiveness on out of sample
+risk estimation.
+
+# Data and Methods
+
+The selected data set consists of 2,737 daily return observations of the
+ticker SPY from January 5, 2016 through November 20, 2026. Daily closing
+prices were obtained from the final intraday price observations for each
+trading day. We selected a temporal data split in which the training
+period was 2016 through 2023 and the testing period was 2024 through
+2026. The testing data was excluded from parameter estimation and used
+only for out-of-sample validation. We first define daily log returns as:
+
+$$
+r_t = 100 \log\left(\frac{P_t}{P_{t-1}}\right)
+$$
+
+where $P_t$ represents the closing price of SPY on trading day $t$.
+Returns are multiplied by 100 to express continuously compounded daily
+returns in percentage terms.
+
+Before any models are fit we must examine the distinct statistical
+properties of the observed return data. If our data behaves normally
+there is no need to extend more complex models. More precisely, we are
+examining the presence of extreme observations and the dependence
+structure of returns against time. Table 1 displays these key
+characteristics from our training sample.
+
+```{r descriptive-statistics, echo=FALSE}
+returns <- arrow::read_parquet(
+  "data/processed/spy_daily_returns.parquet"
+)
+
+r <- returns$log_return
+
+statistics <- data.frame(
+  Statistic = c(
+    "Observations",
+    "Mean daily return (%)",
+    "Median daily return (%)",
+    "Daily standard deviation (%)",
+    "Annualized volatility (%)",
+    "Minimum daily return (%)",
+    "Maximum daily return (%)",
+    "Skewness",
+    "Excess kurtosis"
+  ),
+  Value = c(
+    length(r),
+    mean(r),
+    median(r),
+    sd(r),
+    sd(r) * sqrt(252),
+    min(r),
+    max(r),
+    e1071::skewness(r, type = 2),
+    e1071::kurtosis(r, type = 2)
+  )
+)
+
+knitr::kable(
+  statistics,
+  digits = 4,
+  caption = "Descriptive Statistics of Daily SPY Returns"
+)
+```
+
+```{r return-diagnostics, fig.width=10, fig.height=7, fig.cap="Distributional and temporal characteristics of daily SPY returns.", echo=FALSE}
+library(ggplot2)
+library(patchwork)
+
+returns <- returns[order(returns$session_date), ]
+r <- returns$log_return
+
+# Rolling annualized volatility
+returns$rolling_vol <- stats::filter(
+  r, rep(1/21, 21), sides = 1
+)
+
+returns$rolling_vol <- zoo::rollapply(
+  r, 21, sd, fill = NA, align = "right"
+) * sqrt(252)
+
+# Empirical distribution
+p1 <- ggplot(returns, aes(x = log_return)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    bins = 90, fill = "steelblue", color = "white"
+  ) +
+  stat_function(
+    fun = dnorm,
+    args = list(mean = mean(r), sd = sd(r)),
+    color = "firebrick", linewidth = 1
+  ) +
+  labs(
+    title = "Empirical Return Distribution",
+    x = "Daily Log Return (%)",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+# Normal Q-Q plot
+p2 <- ggplot(returns, aes(sample = log_return)) +
+  stat_qq(color = "steelblue", size = 0.8) +
+  stat_qq_line(color = "firebrick") +
+  labs(
+    title = "Normal Q-Q Plot",
+    x = "Theoretical Quantiles",
+    y = "Observed Quantiles"
+  ) +
+  theme_minimal()
+
+# Daily returns
+p3 <- ggplot(returns, aes(as.Date(session_date), log_return)) +
+  geom_line(color = "steelblue", linewidth = 0.3) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  labs(
+    title = "Daily SPY Returns",
+    x = "Date",
+    y = "Daily Log Return (%)"
+  ) +
+  theme_minimal()
+
+# Rolling volatility
+p4 <- ggplot(returns, aes(as.Date(session_date), rolling_vol)) +
+  geom_line(color = "firebrick", linewidth = 0.5, na.rm = TRUE) +
+  labs(
+    title = "21-Day Rolling Volatility",
+    x = "Date",
+    y = "Annualized Volatility (%)"
+  ) +
+  theme_minimal()
+
+# Combined figure
+(p1 | p2) / (p3 | p4) +
+  plot_annotation(tag_levels = "A")
+```
+
+Looking more closely at the observed skewness and excess kurtosis of
+-0.6777 and 15.74 respectively. The large excess kurtosis suggest
+extreme observations occur more frequently than a traditional normal
+distribution may suggest. The negative skewness indicates the asymmetry
+in the empirical return distribution toward negative returns, this will
+be evaluated later. In plots C and D, we observe substantial changes in
+the volatility of daily returns over time, with periods of elevated
+volatility tending to persist rather than occurring as isolated events.
+
+## Hidden Markov Models
+
+Given the observed heavy tails and persistent regime states we introduce
+the Hidden Markov Model. Since these states are not directly observable
+we use the HMM model to estimate the statistical properties of each
+regime and the probabilities of transitioning between them.
+
+Let $S_t$ denote the latent market state at trading day t. Restricting
+the model to two states yields:
+
+$$
+S_t \in \{1,2\}
+$$
+
+We assume that the latent states follow a first-order Markov chain
+satisfying the Markov property:
+
+$$
+P(S_{t+1}=j \mid S_t=i,S_{t-1},\ldots,S_1)
+=
+P(S_{t+1}=j \mid S_t=i)
+$$ In laymen terms, the probability of the next state is only dependent
+on the current state status. The probability of being in a low
+volatility regime or a high volatility regime is only dependent on what
+regime we were in on $t_{i-1}$ the day prior.
+
+This allows us to define the transition probability matrix to model the
+regime transitions:
+
+$$
+P =
+\begin{pmatrix}
+p_{11} & p_{12} \\
+p_{21} & p_{22}
+\end{pmatrix}
+$$
+
+where $p_{ij}$ represents the probability of transitioning from state
+$i$ to state $j$ in one trading day, and each row of $P$ sums to one.
+
+Looking at our transition matrix more closely focusing on the diagonal
+elements, those modeling the probability of staying in the current
+regime on the subsequent observed day. Given that the duration of a
+latent state follows a geometric distribution, we can define the
+expected number of consecutive trading days spent in regime $i$ as:
+
+$$
+E[D_i] = \frac{1}{1-p_{ii}}
+$$ We can then determine the long run probability of occupying each
+regime by solving for the stationary distribution of $\pi$ which
+satisfies,
+
+$$
+\pi P = \pi, \qquad \pi_1 + \pi_2 = 1
+$$ \## Gaussian Hidden Markov Model
+
+The baseline model going forward will fit Gaussian distributions for the
+underlying latent market states. Each state we define will have its own
+characteristic parameters for their respective means and variances.
+
+$$
+r_t \mid S_t=i \sim N(\mu_i,\sigma_i^2),
+\qquad i \in \{1,2\}
+$$
+
+After conditioning on the current latent state of the market, the
+observed returns are assumed to be independent. Thus our parameters to
+be estimated are:
+
+$$
+\theta = \{\mu_1,\mu_2,\sigma_1^2,\sigma_2^2,P,\pi_0\}
+$$
+
+where $\pi_0$ represents the initial state probabilities.
+
+A problematic feature of modeling the latent volatility of return data
+is that, volatility is inherently latent and thus unobservable. To
+efficiently estimate our parameters of interest we implement the
+Baum-Welch algorithm. The Baum-Welch algorithm is a specific application
+of the Expectation-Maximization (EM) algorithm for Hidden Markov Models.
+The algorithm functions iteratively estimating the probabilities of
+occupying and transitioning between latent states and then uses these
+probabilities to update the estimated model parameters.
+
+The EM algorithm consists of two steps, the expectation step and the
+maximization step. In the expectation step, we implement the
+forward-backward algorithm to estimate the conditional probabilities of
+occupying each latent state and transitioning between states given th
+observed returns and current parameter estimates. The maximization step
+then uses these probabilities as weights to update the regime specific
+means, variances, and transition probabilities. These two steps are
+repeated until convergence of the log-likelihood. The full algorithm can
+be seen:
+
+```{r baum-welch-algorithm, echo=FALSE, results='asis'}
+algorithm <- data.frame(
+  "Algorithm 1: Baum-Welch Estimation" = c(
+    "**Input:** Observed returns $r_1,\\ldots,r_T$",
+    "$\\qquad$ Initial parameters $\\theta^{(0)}$, tolerance $\\epsilon$",
+    "**Initialize:** $k=0$",
+    "**Repeat:**",
+    "$\\quad$ **E-step:**",
+    "$\\qquad$ Compute forward probabilities $\\alpha_t(i)$",
+    "$\\qquad$ Compute backward probabilities $\\beta_t(i)$",
+    "$\\qquad$ Compute smoothed state probabilities $\\gamma_t(i)$",
+    "$\\qquad$ Compute joint transition probabilities $\\xi_t(i,j)$",
+    "$\\quad$ **M-step:**",
+    "$\\qquad$ Update regime means $\\mu_i^{(k+1)}$",
+    "$\\qquad$ Update regime variances $(\\sigma_i^2)^{(k+1)}$",
+    "$\\qquad$ Update transition matrix $P^{(k+1)}$",
+    "$\\qquad$ Update initial state probabilities $\\pi_0^{(k+1)}$",
+    "$\\qquad$ Evaluate log-likelihood $\\ell(\\theta^{(k+1)})$",
+    "$\\qquad$ $k \\leftarrow k+1$",
+    "**Until:** $|\\ell(\\theta^{(k)})-\\ell(\\theta^{(k-1)})|<\\epsilon$",
+    "**Return:** $\\hat{\\theta}=\\theta^{(k)}$"
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  algorithm,
+  escape = FALSE,
+  align = "l"
+)
+```
+
+
+
+
+An important note is that the EM algorithm is susceptible for local
+maxima convergence. To combat this we repeat the estimation procedure
+across 15 different parameter initialization. We can compare the
+resulting parameter estimates an maximized log-likelihoods to evaluate
+computability and stability of our problem and algorithm.
+
+Running the EM algorithm on the SPY training data yielded excellent
+convergence both in efficiency and agreement among converged parameters.
+
+```{r hmm-convergence, echo=FALSE, fig.cap="Gaussian HMM log-likelihood convergence across 15 parameter initializations.", out.width="100%"}
+knitr::include_graphics("notebooks/gaussian_hmm_convergence.png")
+```
+
+```{r hmm-convergence-table, echo=FALSE, fig.cap="Final parameter estimates and log-likelihoods across 15 initializations.", out.width="100%"}
+knitr::include_graphics("notebooks/gaussian_hmm_trials_table.png")
+```
+
+Across all 15 parameter initializations the Baum-Welch algorithm
+converged to approximately the same log-likeihood pf -2665.31. While
+this does not guarantee convergence to a global maximum, it provides
+evidence that our parameter estimates are relatively insensitive to the
+selected initial conditions.
+
+## Regime Identification
+
+Having estimated the parameters for our Gaussian HMM we can begin the
+attempt to identify the historical regimes across our training data.To
+estimate the the probability of occupying each latent state at any given
+trading day. We consider two methods of regime identification, filtering
+and smoothing.
+
+Filtered state probabilities are defined where only the return
+observation through trading day $t$ are used to estimate the current
+market state. We will use this filtered state probability when we apply
+our HMM models to forecasting risk. Alternatively, smoothed
+probabilities are defined using the entire sequence of observed returns
+are used to estimate the underlying state at time $t$. Smoothed
+probabilities will mostly be used for confirmation of model validity.
+
+Given the restricted state space model of exactly two distinct states we
+can use a probability of exceeding 0.5 for the high-volatility state
+results in a high-volatility classification. Vice versa for the
+low-volatility state.
+
+$$
+\hat{S}_t =
+\begin{cases}
+1, & \alpha_t(2) \leq 0.5 \\
+2, & \alpha_t(2) > 0.5
+\end{cases}
+$$
+
+Due to the underlying market states being latent we cannot measure them
+directly to evaluate the accuracy of our regime classifier. Rather we
+can construct an empirical benchmark utilizing rolling realized
+volatility. The 21 day rolling annualized volatility is as defined:
+
+$$
+\hat{\sigma}_{t,21} =
+\sqrt{
+\frac{252}{20}
+\sum_{j=0}^{20}(r_{t-j}-\bar{r}_{t,21})^2
+}
+$$
+
+The evaluation of the agreement between the classifications using the
+overall classification agreement rate, precision, and recall of the high
+volatility regime. Most importantly it must be noted we should not
+expect a one hundred percent agreement even if our model was perfect. We
+are inherently checking agreement with an approximated representation of
+the latent state, there is a "baked in" randomness.
+
+To distinguish between the high and low volatility market environments,
+we selected the 75th percentile of rolling volatility within the
+training period as our classification threshold. The threshold is
+defined exactly as:
+
+$$
+c = Q_{0.75}(\hat{\sigma}_{t,21}^{\text{train}})
+$$
+
+$$
+S_t^{\text{benchmark}} =
+\begin{cases}
+1, & \hat{\sigma}_{t,21} \leq c \\
+2, & \hat{\sigma}_{t,21} > c
+\end{cases}
+$$ \## Bootstrap Confidence Intervals
+
+To evaluate the uncertainty associated with our estimated regime
+parameters confidence intervals are constructed using bootstrapped re
+sampling. Particularly examining the variability of the estimated
+conditional means, volatilites, transition probabilities, expected
+regime duration, and stationary probabilities. This allows us to examine
+whether the estimated regimes remain distinguishable when accounting for
+parameter uncertainty.
+
+Using a parametric bootstrap, 300 return sequences were simulated from
+our Gaussian HMM, each of equal length to the original training data
+set. For each simulated sequence, we refit the model using the EM
+algorithm and recorded the resulting parameter estimates. To account for
+potential label switching between states, the regime are ordered by
+their estimated conditional variances after each replication. We
+construct 95% confidence intervals by taking the 2.5 and 97.5
+percentiels of the resulting empirical distributions.
+
+$$
+CI_{95\%}(\theta_j) =
+\left[
+Q_{0.025}(\hat{\theta}_j^*),
+Q_{0.975}(\hat{\theta}_j^*)
+\right]
+$$
+
+## Student-t Hidden Markov Models
+
+Our baseline Gaussian HMM allows for changes in the conditional mean and
+variance across regimes but there is still a problem, we still assume
+that returns from each regime are normally distributed. Given the
+observed heavy tail nature of our observed data, we extend the model by
+replacing the Gaussian emission distributions with Student-t
+distributions. This allows for one more component to capture the heavy
+tail behavior across the latent states.
+
+$$
+r_t \mid S_t=i \sim t_{\nu_i}(\mu_i,s_i),
+\qquad i \in \{1,2\}
+$$ Each regime going forward will be characterized with three rather
+than two parameters. The location parameter $\mu_i$, a scale parameter
+$s_i$, and an associated degree of freedom $\nu_i$. It is important to
+also note that the scale parameter and variance parameter from the
+normal distribution are not equivalent predictors for one another. For
+$\nu_i >2$, the conditional variance is defined as
+
+$$
+\operatorname{Var}(r_t \mid S_t=i)
+=
+s_i^2\frac{\nu_i}{\nu_i-2}
+$$ which leads directly into calculating the annualized volatility of
+each regime as:
+
+$$
+\sigma_{i,\text{annual}} =
+\sqrt{252}\,s_i\sqrt{\frac{\nu_i}{\nu_i-2}}
+$$
+
+The parameter estimation for our fitted Student-t emission distributions
+will not utilize the (EM) Baum-Welch algorithm as before. Instead the
+model parameters will be estimated through numerical maximum likelihood.
+We use the forward algorithm to evaluate the likelihood of the observed
+return sequence given the current parameter estimates.
+
+$$
+\hat{\theta} =
+\arg\max_{\theta}
+\sum_{t=1}^{T}
+\log\left(
+\sum_{i=1}^{2}
+P(S_t=i\mid r_1,\ldots,r_{t-1},\theta)
+f_i(r_t;\theta)
+\right)
+$$ For our analysis we restricted the scale parameter to strictly
+positive values and the degrees of freedom to values greater than two to
+ensure the conditional independence of each regime. The same methods for
+regime classification will be followed as in identification agreement of
+the Gaussian HMM. Bootstrapping will also be conducted in the same
+fashion as outlined before.
+
+## GARCH Models
+
+A major limitation to both the baseline Gaussian and Student-t HMMs is
+that the conditional variance remains constant within each individual
+regime. While these models account for volatility to go through changes
+between states, it does not account for volatility clustering and the
+dependence of the current volatility on market shocks. To address this
+limitation GARCH models have been traditionaly used in finance settings
+because they can explicitly model these random shocks.
+
+We can define the process as such:
+
+$$
+r_t = \mu + \epsilon_t,
+\qquad \epsilon_t = \sigma_t z_t
+$$ where $z_t$ follows a standardized Student-t distribution with unit
+variance. The conditional variance is defined recursively as:
+
+$$
+\sigma_t^2 =
+\omega + \alpha\epsilon_{t-1}^2 +
+\beta\sigma_{t-1}^2
+$$ where $\omega$ represents the constant component of conditional
+variance. $\alpha$ measures the response of volatility to previous
+market shocks. $\beta$ measures the dependence on previous conditional
+variances.
+
+To evaluate the effectiveness of the GARCH model in accounting for
+volatility clustering, we examine the autocorrelation of the squared
+standardized residuals and compare it to that of the original squared
+returns.
+
+We will not go into the mathematical reasoning of implemented Ljung-BOX
+and ARCH-LM tests but we will utilize these to determine whether
+significant serial dependence or conditional heteroskedasticity remains
+after fitting our models.
+
+## Markov-Switching GARCH
+
+While our HMMs account for changes in the volatility through transitions
+between latent states, they do not explicitly model the response of
+volatility to individual market shocks. Conversely, a traditional GARCH
+model accounts for the magnitude and persistence of market shocks but
+assumes that the same volatility process governs all market conditions.
+By incorporating a Markov chain into the GARCH framework, we can account
+for both regime dependent volatility and the response to market shocks.
+As before we will induce a strict two state assumption for
+interprability.
+
+$$
+\sigma_{i,t}^2 =
+\omega_i +
+\alpha_i\epsilon_{t-1}^2 +
+\beta_i\sigma_{i,t-1}^2,
+\qquad i \in \{1,2\}
+$$
+
+Each of the two latent states will have their own respective parameters
+to shocks and persistence of the conditional volatility. The underlying
+states continue to change with respect to our defined HMM.
+
+$$
+z_{i,t} \sim
+\begin{cases}
+N(0,1) & \text{Gaussian} \\
+t_{\nu_i}^{*} & \text{Student-t} \\
+\text{Skew-}t_{\nu_i,\lambda_i}^{*} & \text{Skewed Student-t}
+\end{cases}
+$$
+
+To combine the two modeling perspectives we fit the general GARCH models
+with respective variations of the general MS-GARCH framework. Fitting
+the Gaussian, Student-t, and Skewed Student-t variations we can examine
+the impact of accounting for heavy tails provides an empirical benefit
+over the increased model complexity. We compare model effectiveness
+using traditional AIC, BIC, and distributional diagnostics.
+
+##Regime Conditioned Risk Estimation
+
+To evaluate the impacts and effectiveness of our fitted models to
+identify and characterize financial market regimes we look at financial
+risk. Using the fitted Student-t HMM we implement a Monte Carlo
+simulation to generate potential future return sequences conditional on
+the initial market state. Rather than assuming that the initial regime
+persists throughout the simulation we allow the underlying latent state
+to evolve just as we did in the baseline models.
+
+The general methodology is as follows:
+
+```{r monte-carlo-algorithm, echo=FALSE, results='asis'}
+algorithm <- data.frame(
+  "Algorithm 2: Regime-Conditioned Monte Carlo" = c(
+    "**Input:** Initial state $S_0$, transition matrix $\\hat{P}$",
+    "$\\qquad$ Fitted parameters, horizon $h$, simulations $B$",
+    "**For** $b=1,\\ldots,B$:",
+    "$\\quad$ Initialize state $S_0^{(b)}$",
+    "$\\quad$ **For** $t=1,\\ldots,h$:",
+    "$\\qquad$ Sample $S_t^{(b)}$ from transition matrix",
+    "$\\qquad$ Sample $r_t^{(b)}$ from emission distribution",
+    "$\\quad$ **End For**",
+    "$\\quad$ Calculate cumulative return $R_h^{(b)}$",
+    "**End For**",
+    "**Return:** Empirical distribution of cumulative returns"
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  algorithm,
+  escape = FALSE,
+  align = "l"
+)
+```
+
+
+Calculating the cumulative simple percentage return for each simulated path as :
+
+$$
+R_h^{(b)} =
+100\left[
+\exp\left(\frac{1}{100}
+\sum_{t=1}^{h}r_t^{(b)}\right)-1
+\right]
+$$
+
+Repeating this procedure conditional on each initial market state we get two empirical distributions of potential cumulative returns. By comparing these distributions we can quantify the differences in financial risk associated with initially occupying a low or high volatility regime while accounting for the possibility of future transitions.
+
+##Value at Risk and Expected Shortfall
+
+Using these simuated return distributions we can iteratively quantify the financial risk associated with each initial market regime through two risk measures.Value at Risk measures the loss threshold that is exceeded with a specified probability over a given investment horizon. For example, a 95% VaR of 100 over a 21-trading-day horizon indicates that there is an estimated 5% probability of incurring a cumulative loss greater than 100 by the end of that period. Expected Shortfall extends this measure by estimating the average loss conditional on exceeding the VaR threshold.
+
+We define Value at Risk level $c$ as:
+
+$$
+\operatorname{VaR}_c(R_h) = -Q_{1-c}(R_h)
+$$
+and Expected Shortfall as:
+
+$$
+\operatorname{ES}_c(R_h) =
+-E\left[R_h \mid R_h \leq -\operatorname{VaR}_c(R_h)\right]
+$$
+VaR provides an estimate of the loss threshold but explicitly does not provide information about the magnitude of losses beyond that threshold. By calculating both measures conditional on the initial market regime, we can examine how changes in market conditions affect both the probability and severity of extreme losses for traders.
+
+
+##Out of Sample VaR Backtesting
+
+To evaluate the effectiveness of our competing models in forecasting risk we conduct an out of sample VaR backtest using only the filtered daily return observations from 2024-2026. For each trading day observation we generate a one day ahead VaR estimate at both the 95 and 99 percent confidence levels. A VaR violation occurs when the realized loss exceeds the estimated VaR threshold.
+
+To evaluate the significance of the deviations from the expected violation rate we implement the Kupiec Unconditional coverage test along with the Christoffersen independence test to check whether violations tend to cluster together over time. We will not go into the mathematics of these methods.
+
+```{r var-tests-table, echo=FALSE}
+var_tests <- data.frame(
+  "Statistical Test" = c(
+    "Kupiec Unconditional Coverage",
+    "Christoffersen Independence",
+    "Christoffersen Conditional Coverage"
+  ),
+  "Null Hypothesis" = c(
+    "The probability of a VaR violation equals $1-c$.",
+    "VaR violations are serially independent.",
+    "VaR violations occur at the correct rate and are independent."
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  var_tests,
+  escape = FALSE,
+  align = c("l", "l"),
+  caption = "Statistical Tests for VaR Backtesting"
+)
+```
+
+By comparing the results of these tests across our fitted models, we can evaluate whether incorporating latent regime structures, heavy-tailed distributions, and dynamic conditional volatility provides improvements in out-of-sample risk calibration.
+
+
+# Results
+
+##Gaussian HMM: Parameter estimation and Characteristics
+
+Firstly, we look at the estimated parameters of our Gaussian HMM.
+
+$$
+\hat{P} =
+\begin{pmatrix}
+0.9805 & 0.0195 \\
+0.0350 & 0.9650
+\end{pmatrix}
+$$
+
+```{r gaussian-hmm-results, echo=FALSE, out.width="100%", fig.cap="Estimated Gaussian HMM regime characteristics and 95% bootstrap confidence intervals."}
+knitr::include_graphics(
+  "notebooks/gaussian_hmm_bootstrap_table.png"
+)
+```
+
+The estimated Gaussian Hmm identifies two substantially different volatility environments. The estimated annualized volatility of the high volatility regime is about 3.2 times more than that of the lower volatility regime. Both states also exhibit the large (0>>s>1) self transition probabilities resulting in very long regime respective regime duration of 51.2 and 25.5 days respectively.
+
+
+Evaluating the bootstrap confidence interval results we can see a clear difference in th estimated volatility of the two latent states.We also observe that the low regime mean is confidently postive while the high regime mean is not.
+
+We can visualize our fitted Gaussian distributions for each latent state.
+
+```{r gaussian-regime-densities, echo=FALSE, fig.width=8, fig.height=4, fig.cap="Estimated Gaussian return distributions conditional on the latent market state."}
+x <- seq(-7, 7, length.out = 1000)
+
+densities <- data.frame(
+  Return = rep(x, 2),
+  Density = c(
+    dnorm(x, mean = 0.1156, sd = 0.5586),
+    dnorm(x, mean = -0.0828, sd = 1.7885)
+  ),
+  Regime = rep(
+    c("Low Volatility", "High Volatility"),
+    each = length(x)
+  )
+)
+
+ggplot(densities, aes(Return, Density, color = Regime)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_color_manual(values = c(
+    "Low Volatility" = "steelblue",
+    "High Volatility" = "firebrick"
+  )) +
+  labs(
+    x = "Daily Log Return (%)",
+    y = "Conditional Density"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+Using the estimated transition probabilities we find that the expected duration of the low volatility regime is approximately 51.2 days, compared to 28.5 for the latter. Both states exhibit extreme persistence keying that we were able to capture some aspect of the volatility clustering.
+
+```{r gaussian-regime-characteristics, echo=FALSE, out.width="100%", fig.cap="Estimated regime characteristics and corresponding 95% bootstrap confidence intervals."}
+knitr::include_graphics(
+  "notebooks/gaussian_hmm_full_bootstrap_table.png"
+)
+```
+
+Using the methods outlined we can then classify the historical regimes of the SPY. The results are as follows:
+
+```{r gaussian-historical-regimes, echo=FALSE, out.width="100%", fig.cap="Historical SPY returns and smoothed high-volatility regime probabilities."}
+knitr::include_graphics(
+  "notebooks/gaussian_hmm_historical_regimes.png"
+)
+```
+The smoothed state probabilities appear consistent with the periods of elevated volatility identified in the exploratory analysis. Connecting this plot to major market events also strengthens our interpretation. looking specifically at the increased volatility during 2020 as a results of the covid pandemic compared to the low volatility time around 2017.
+
+## Regime Classification Performance
+
+To further evaluate the historical regime classifications, we compare the filtered and smooth states assignments are compared with the 21-day rolling volatility benchmark. The results are a follows:
+
+```{r gaussian-classification-results, echo=FALSE}
+classification <- data.frame(
+  Metric = c(
+    "Overall Agreement",
+    "High-Volatility Precision",
+    "High-Volatility Recall",
+    "Matching Classifications"
+  ),
+  Filtered = c(
+    "84.68%", "66.99%", "87.41%", "1686 / 1991"
+  ),
+  Smoothed = c(
+    "83.93%", "65.92%", "86.13%", "1671 / 1991"
+  )
+)
+
+knitr::kable(
+  classification,
+  align = c("l", "c", "c"),
+  caption = "Gaussian HMM Classification Performance"
+)
+```
+
+Both the smooth and filtered classification methods produced approximately an 84 percent agreement with our volatility regime proxy. Considering the inherently randomness in our testing metric these are both relatively good scores.
+Both methods produced high recall indicating majority of the trading days classified as high volatility were identified although the precision is not as successful.The lower precision suggests that the model tends to classify additional trading days as high volatility that fall below the benchmark threshold.
+
+##Student-t HMM Results
+
+The Gaussian HMM was relatively effective at identifying different regimes accurately but perhaps account for heavy tail observations could make the model more accurate and precise. The results of the fitted Student-t HMM is :
+
+```{r student-t-hmm-results, echo=FALSE, out.width="100%", fig.cap="Estimated Student-t HMM parameters and 95% bootstrap confidence intervals."}
+knitr::include_graphics(
+  "notebooks/student_t_hmm_bootstrap_table.png"
+)
+```
+
+with associated transition matrix:
+
+$$
+\hat{P}_{t} =
+\begin{pmatrix}
+0.982759 & 0.017241 \\
+0.025104 & 0.974896
+\end{pmatrix}
+$$
+And comparing with our gaussian model yields:
+
+```{r hmm-comparison, echo=FALSE}
+comparison <- data.frame(
+  Characteristic = c(
+    "Mean Daily Return (%)",
+    "Annualized Volatility (%)",
+    "Persistence Probability (%)",
+    "Expected Duration (Days)",
+    "Stationary Probability (%)",
+    "Degrees of Freedom"
+  ),
+  "Gaussian Low" = c(0.1156, 8.87, 98.05, 51.2, 64.2, NA),
+  "Gaussian High" = c(-0.0828, 28.39, 96.50, 28.5, 35.8, NA),
+  "Student-t Low" = c(0.1111, 8.80, 98.28, 58.0, 59.29, 7.22),
+  "Student-t High" = c(-0.0107, 26.53, 97.49, 39.8, 40.71, 4.74),
+  check.names = FALSE
+)
+
+knitr::opts_knit$set()
+options(knitr.kable.NA = "-")
+
+knitr::kable(
+  comparison,
+  digits = 4,
+  caption = "Comparison of Gaussian and Student-t HMM Regime Characteristics",
+  align = c("l", "c", "c", "c", "c")
+)
+```
+
+The estimated regime characteristics remain relatively consistent after switching emission distributions. Both models were able to identify the two latent regime states with approximately a three times larger volatility parameter. One immediate drawback is that the Student-t model describes a very slow transitioning and very persistent model. The expected time in the high volatility regime increased to 39.8 trading days, which will not apply to many financial situations.
+
+The estimated parameters for our fitted t model were degrees of freedom of 7.22 and 4.74 for the low and high volatility regimes. This suggests the high volatility regime has heavier tails but the confidence intervals in the degree of freedom parameters muddies this interpretation. 
+
+##GARCH and Markov Switching  GARCH Results
+
+Combining the two prespectives on modeling these latent regimes yielded the MS-GARCH framework for which we compared three different variations. Where each variation considered a different emission distribution of Gaussian, Student-t, and Skewed Student-t. 
+
+Our baseline GARCH(1,1) model yielded an estimated conditional variance equation given by:
+
+$$
+\hat{\sigma}_t^2 =
+0.0178 + 0.1811\epsilon_{t-1}^2
++ 0.8189\sigma_{t-1}^2
+$$
+with respective diagnostics:
+
+```{r garch-diagnostics, echo=FALSE}
+diagnostics <- data.frame(
+  Diagnostic = c(
+    "Squared Return ACF (Lag 1)",
+    "Squared Return ACF (Lag 10)"
+  ),
+  Before = c(0.4931, 0.2376),
+  After = c(0.0118, 0.0248)
+)
+
+knitr::kable(
+  diagnostics,
+  digits = 4,
+  caption = "Autocorrelation Before and After GARCH Estimation"
+)
+
+tests <- data.frame(
+  Test = c(
+    "Ljung-Box (Residuals)",
+    "Ljung-Box (Squared Residuals)",
+    "ARCH-LM"
+  ),
+  "P-value" = c(0.7481, 0.6145, 0.6370),
+  check.names = FALSE
+)
+
+knitr::kable(
+  tests,
+  digits = 4,
+  caption = "GARCH Standardized Residual Diagnostics"
+)
+```
+
+The effectiveness of the GARCH model is evident in the reduction of autocorelation in the squared standardized residuals. Lag one correlation decreased from 0.4931 to 0.0118.None of the three diagnostic tests rejected their respective nulls.
+
+###Markov Switching GARCH Results
+
+The results of the fitted MSGARCH models and variants are as follows:
+
+```{r msgarch-comparison, echo=FALSE}
+msgarch <- data.frame(
+  Characteristic = c(
+    "Log-Likelihood",
+    "AIC",
+    "BIC",
+    "State 1 Duration (Days)",
+    "State 2 Duration (Days)",
+    "Normalized State Entropy"
+  ),
+  "Student-t" = c(
+    -2493.30, 5010.60, 5077.88,
+    32.94, 1.39, 0.1538
+  ),
+  "Skewed Student-t" = c(
+    -2484.01, 4996.03, 5074.52,
+    54.27, 2.90, 0.1464
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  msgarch,
+  digits = 4,
+  align = c("l", "c", "c"),
+  caption = "Markov-Switching GARCH Model Comparison"
+)
+```
+
+The skewed Student-t specification produces a greater log-likelihood and a lower AIC and BIC values than its symmetric counterpart. The difference in BIC is negligible though and suggests this difference of models may not be significant. 
+
+The most poignant results from this fitting of models is how the expected regime duration changes compared to our simple HMMs. The MSGARCH models have an expected duration of only 1.39 and 2.9 trading days under both t variations. This must be noted, that incorporating the GARCH framework account for volatility clustering the latent states appear to distinguish temporary market shocks rather than extended volatility environments.
+
+##Regime Conditioned Financial Risk
+
+Using the fitted Student-t HMM and the previously outlined Monte carlo sim procedure, cumulative return distributions are generated conditional on initially occupying each latent state. The objective is to quantify the extent to which the initial market environment influences potential future losses over some horizon.
+
+```{r regime-risk-results, echo=FALSE}
+risk <- data.frame(
+  "Risk Measure" = c(
+    "99% Value at Risk",
+    "99% Expected Shortfall",
+    "Probability of Loss > 5%",
+    "Return Standard Deviation"
+  ),
+  "Low Volatility Start" = c(
+    "9.61%", "12.22%", "3.97%", "3.88%"
+  ),
+  "High Volatility Start" = c(
+    "15.70%", "18.13%", "20.33%", "7.01%"
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  risk,
+  align = c("l", "c", "c"),
+  caption = "Regime-Conditioned Financial Risk Estimates"
+)
+```
+
+With the back testing results a follows:
+
+```{r final-var-backtesting, echo=FALSE, out.width="100%", fig.cap="Out-of-sample Value at Risk backtesting results."}
+knitr::include_graphics(
+  "notebooks/results/final_var_backtesting_table.png"
+)
+```
+Both traditional HMM specification underestimate financial risk, producing violation rates greater than th expected rates at both confidence intervals. The conditional coverage test reject both models at the 5 percent level. Despite their ability to identify persistent volatility environments, the assumption of constant conditional variance within each regime appears to limit their effectiveness in short term forecasting. 
+
+Contrarily, none of the three MSGARCH specifications are rejected by the conditional coverage tests at either confidence level. It is also noteworthy that Gaussian MSGARCH produces comparable results to the more complex alternatives.
+
+
+# Conclusion
+
+The primary research objective for this project was to create a model utilizing HMMs to effectively capture the dynamic latent volatility observed in return data and identify those latent regimes. Both the Gaussian and Student-t HMMs identified two persistent volatility environments. A shared conclusion from both models is a high volatility regime having a conditional volatility approximately three times larger than its low volatility counterpart. The consistency of these estimates across both emission specifications provide evidence that the identified regime structure is not strictly Gaussian.
+
+The inclusion of GARCH substantially changed the interpretation of the underlying market states. The MSGARCH models captured a relatively neutral market environment then short high stress shocks that induce high volatility regimes. The MSGARCH models also provided a better calibrated out of sample VaR estimate than the traditional HMMs. The result suggests that accounting for the dynamic conditional volatility is more consequential for risk estimation than increasing th complexity of the underlying distribution.
+
+This analysis produced several significant results but its limitations must be noted. Specifically this modeling only analyzes the SPY index which is not an adequate proxy for representing the entire market risk through its volatility. Secondly, for interprability we restricted our latent Markov models to only two states, expanding and looking past this may provide additional information. Most importantly, attempting to model a latent parameter let alone one that has dynamic characteristics is inherently an impossible task since we can not compare with a historical true proxy.
+
+
+# References

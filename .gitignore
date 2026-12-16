@@ -1,0 +1,29 @@
+# Python cache and environments
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+.env
+.env.*
+.vscode/
+
+# Data and generated results
+/data/
+/results/
+/outputs/
+/notes/
+/notebooks/results/
+
+# Generated documents and figures
+*.html
+*.png
+*.pdf
+*.tex
+*.pkl
+*.parquet
+*.zip
+
+# Other excluded files
+/github_inventory.csv
+/README.md
